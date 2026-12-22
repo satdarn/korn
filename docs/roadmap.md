@@ -5,40 +5,41 @@ then grow that into a shell that spawns other programs.
 
 ## Current state
 
-Works:
+Milestones M0–M4 are implemented:
 
 - Multiboot2 boot, long mode, higher-half kernel.
-- Physical frame allocator over all available RAM.
-- 4-level paging, direct map, `paging_new_address_space()`.
-- GDT with user code/data selectors and a TSS.
-- IDT (48 stubs), PIC, PS/2 keyboard, serial + VGA console.
-- Ring-0 shell; flat ring-0 module runner.
+- Physical frame allocator, 4-level paging, direct map, address-space
+  creation and teardown.
+- GDT/TSS, IDT with DPL3 `int 0x80` gate, PIC, keyboard ring buffer, serial +
+  VGA console.
+- ELF64 `ET_EXEC` loader with W^X `PT_LOAD` mapping, per-process address
+  spaces, 4-page user stacks with `argc`/`argv`.
+- Ring-3 entry/exit with per-depth kernel stacks and synchronous nested
+  `spawn`.
+- Syscalls: `read`, `write`, `exit`, `getpid`, `spawn`.
+- User fault isolation (`exit` code `128 + vector`), no frame leaks.
+- Deferred kernel launcher shell (`shell_run`), user runtime (`crt0` + lib),
+  and a ring-3 shell (`ush`) with demo programs.
 
-Missing:
+Still missing:
 
-- ELF loader.
-- Ring-3 entry and per-process `TSS.RSP0`.
-- Syscalls (`int 0x80` gate not installed; `SYSCALL` MSRs not programmed).
-- User fault recovery (all exceptions panic).
-- Address-space teardown (leaks frames today).
-- Deferred shell execution (currently runs inside the keyboard IRQ).
-- Keyboard ring buffer / blocking `read`.
-- User build toolchain and linker script.
+- Ramdisk and file syscalls (`open`/`read`/`close`, `ls`, `cat` from files).
+- Real schedulable processes: timer IRQ, preemption, process table,
+  `fork`/`execve`/`wait`.
+- `SYSCALL`/`SYSRET` (currently `int 0x80`).
+- Fault-safe `copy_from_user`/`copy_to_user` for bad user pointers.
 
 ## Gaps
 
 | # | Missing piece | Blocks |
 |---|---|---|
-| 1 | ELF64 loader (`PT_LOAD`, BSS, perms) | loading real programs |
-| 2 | Ring-3 entry (`iretq` + `TSS.RSP0`) | leaving CPL0 |
-| 3 | `int 0x80` gate DPL3 + dispatcher | user output/exit |
-| 4 | User fault handling | one bad pointer panics the kernel |
-| 5 | Address-space teardown | leaks per run |
-| 6 | Deferred shell execution | no blocking/scheduling |
-| 7 | Per-process kernel stack | interrupts from ring 3 |
-| 8 | Keyboard ring buffer + `read(0)` | interactive shell |
-| 9 | Program source without a filesystem | boot modules first, ramdisk later |
-| 10 | User toolchain + linker script | user code needs different flags |
+| 1 | Ramdisk + `open`/`read`/`close` | programs without per-module grub lines |
+| 2 | Auto-launch userspace shell at boot | usable shell without `run ush` |
+| 3 | Process table + timer preemption | background jobs, `wait`, `fork` |
+| 4 | Per-process fd table | multiple open files / pipes later |
+| 5 | Fault-safe user copies | returning `EFAULT` instead of panicking |
+| 6 | Kernel heap | dynamic process/stack structures |
+| 7 | `SYSCALL`/`SYSRET` | faster syscall path (ABI unchanged) |
 
 ## Target design
 
@@ -111,7 +112,7 @@ context-switch code needed for the first shell.
 ### ELF loader contract
 
 ```c
-/* src/intf/elf.h */
+/* include/elf.h */
 struct Elf64_Ehdr;
 struct Elf64_Phdr;
 
@@ -170,7 +171,7 @@ active. Never dereference an unchecked user pointer.
 
 ### M0 — Visibility
 
-- Add `meminfo` to `sh.c`: `pmm_total_frames()`, `pmm_free_frames()`,
+- Add `meminfo` to `shell.c`: `pmm_total_frames()`, `pmm_free_frames()`,
   `pmm_max_phys()`, `paging_kernel_pml4()`, and `virt_to_phys` for
   `kernel_main`, `kernel_stack_top`, `PHYS_TO_VIRT(0xB8000)`.
 - Optionally call `mb2_dump_mmap()` behind a shell command.
@@ -178,13 +179,13 @@ active. Never dereference an unchecked user pointer.
 
 ### M1 — ELF loader, still ring 0
 
-- `src/intf/elf.h`, `src/impl/kernel/elf.c` (picked up by the existing
-  `src/impl/kernel/*.c` glob).
+- `include/elf.h`, `kernel/elf.c` (picked up by the existing
+  `kernel/*.c` glob).
 - `module_run_elf(name)`: find module → `paging_new_address_space()` →
   `elf_load()` → map stack → save kernel context → `paging_switch(new)` →
   trampoline sets `rsp` to the user stack and calls entry →
   `paging_switch(kernel)` → free.
-- `src/user/hello.c` linked at `0x400000`; writes COM1 with `out` (legal at
+- `user/bin/hello.c` linked at `0x400000`; writes COM1 with `out` (legal at
   CPL0) and returns `42`.
 - Add Makefile rules and `module2 /boot/hello.elf hello` to `grub.cfg`.
 - Accept: ELF runs in a new address space, marker appears, return value is
@@ -205,8 +206,8 @@ active. Never dereference an unchecked user pointer.
 ### M3 — Deferred shell + user runtime
 
 - Stop executing commands in the keyboard IRQ. `keyboard.c` pushes events
-  into a ring buffer; the `sh()` loop in `main` drains it.
-- `src/user/lib`: `crt0` (`_start` → `main` → `exit`), syscall wrappers,
+  into a ring buffer; the `shell_run()` loop in `main` drains it.
+- `user/lib`: `crt0` (`_start` → `main` → `exit`), syscall wrappers,
   `puts`, minimal `printf`, string helpers.
 - `read(0)`: drain the keyboard buffer; if empty, `sti; hlt; cli` in the
   syscall handler until data arrives.
@@ -215,7 +216,7 @@ active. Never dereference an unchecked user pointer.
 
 ### M4 — Userspace shell
 
-- `src/user/sh.c`: prompt, line editing, builtins (`help`, `exit`), `spawn`
+- `user/bin/ush.c`: prompt, line editing, builtins (`help`, `exit`), `spawn`
   for the rest.
 - Add `echo.elf` as a boot module.
 - Kernel shell gets `run sh`; later auto-spawn at boot.
@@ -240,36 +241,37 @@ Design the syscall table and process struct now so Path A (synchronous spawn)
 
 ## Bugs and risks
 
-1. **TSS IST array has the wrong width** — `gdt.c` declares `uint32_t ist[7]`;
-   IST entries are 8 bytes. Following offsets (`reserved2`, `iomap_base`) are
-   wrong and `tss.ist[0] = ...` overwrites two entries. Works today only
-   because no gate uses an IST index. Fix before using IST1.
-2. **Shell runs in IRQ context with `IF=0`** — `keyboard.c` → `sh.c` →
-   `module.c`. Must be deferred before processes can block.
-3. **Every exception panics** — `idt.c`. Ring-3 faults need a kill path.
-4. **No address-space teardown** — add `paging_destroy_address_space()`;
-   free only PML4 0–255.
-5. **`map_page` can't remap or split** — refuses present leaves, cannot split
+Resolved during M2–M4:
+
+- TSS IST entries are 64-bit; shell execution was moved out of IRQ context;
+  user faults no longer panic; address-space teardown frees lower-half frames
+  and tables; `cld` is executed in `isr_common`; user code has its own
+  compiler flags and linker script.
+
+Remaining:
+
+1. **`map_page` can't remap or split** — refuses present leaves, cannot split
    2 MiB pages. Fine for fresh lower halves; document it.
-6. **Only 48 IDT entries installed** — limit claims 256; unset vectors are
-   non-present. Add `0x80` and a catch-all stub.
-7. **RWX kernel and direct map** — boot PD entries are `0x83` (no NX);
+2. **Only 48 IDT stubs plus syscall** — unset vectors are non-present; a
+   catch-all stub would make stray faults easier to diagnose.
+3. **RWX kernel and direct map** — boot PD entries are `0x83` (no NX);
    `extend_direct_map` only adds NX to new entries. W^X later.
-8. **No `cld` on interrupt entry** — user can set `DF=1`; add `cld` in
-   `isr_common`.
-9. **`DS/ES` across privilege transitions** — set `0x1B` once in
+4. **`DS/ES` across privilege transitions** — set `0x1B` once in
    `usermode_enter`; do not reload to `0x10` in the ISR.
-10. **Kernel heap slot is empty** — `PML4[257]` PDPT exists, nothing mapped.
-    Static pools are fine until `kmalloc` is needed.
-11. **`testmod` relies on port I/O** — ring 3 cannot; user output must be
-    syscalls.
-12. **Upper-half PML4 slots are copied at creation** — create all kernel
-    slots in `paging_init` before any process exists.
-13. **Shared upper-half tables are global** — use distinct ranges for
-    per-process kernel stacks; never free shared tables.
-14. **`pmm_free_frame` has no refcount** — freeing a shared table corrupts
-    every process.
-15. **No FPU/SSE management** — fine for Path A; Path B needs `fxsave`.
-16. **`-mcmodel=kernel` is global** — user code needs
-    `-mcmodel=small -fno-pic -fno-pie -nostdlib -static` and its own linker
-    script.
+5. **Kernel heap slot is empty** — `PML4[257]` PDPT exists, nothing mapped.
+   Static pools are fine until `kmalloc` is needed.
+6. **Static kernel-stack pool** — `um_kstacks[4]` in `.bss` caps nested
+   `spawn` depth; replace with per-process stacks once a process table exists.
+7. **Upper-half PML4 slots are copied at creation** — create all kernel
+   slots in `paging_init` before any process exists.
+8. **Shared upper-half tables are global** — never free shared tables.
+9. **`pmm_free_frame` has no refcount** — freeing a shared table corrupts
+   every process.
+10. **No FPU/SSE management** — fine for Path A; Path B needs `fxsave`.
+11. **User pointer checks are presence-only** — `syscall.c` checks page
+    presence but not writable/user permissions and has no fault fixup;
+    promote to `copy_from_user` / `copy_to_user` before exposing more syscalls.
+12. **Keyboard queue drops on overflow** — 64 events silently discarded if
+    the consumer is too slow.
+13. **Synchronous spawn runs ring 3 with `IF=0`** — interrupts are only
+    enabled while waiting in `read(0)`; timer preemption comes with M6.

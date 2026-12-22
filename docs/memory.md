@@ -5,7 +5,7 @@ page tables are built.
 
 ## Virtual layout
 
-Defined in `src/intf/x86_64/memlayout.h`. 48-bit canonical layout, split at
+Defined in `include/arch/x86_64/memlayout.h`. 48-bit canonical layout, split at
 `USER_TOP`.
 
 | Range | PML4 slot | Meaning |
@@ -33,12 +33,12 @@ KERNEL_IMAGE_TO_PHYS(v) ((uint64_t)(v) - KERNEL_VMA)
 | `KERNEL_VMA` | `0xFFFFFFFF80000000` |
 | `kernel_physical_start` | `0x100000` |
 | `.text` | `0xFFFFFFFF8010A000` (phys `0x10A000`) |
-| `.rodata` | `0xFFFFFFFF8010F000` (phys `0x10F000`) |
-| `.data` | `0xFFFFFFFF80110000` |
-| `bss_start` | `0xFFFFFFFF80111000` |
-| kernel stack (16 KiB) | `0xFFFFFFFF8011A160` – `0xFFFFFFFF8011E160` |
-| `bss_end` | `0xFFFFFFFF8013E200` |
-| `kernel_end` / `kernel_physical_end` | `0xFFFFFFFF8013F000` / `0x13F000` |
+| `.rodata` | `0xFFFFFFFF80111000` (phys `0x111000`) |
+| `.data` | `0xFFFFFFFF80112000` |
+| `bss_start` | `0xFFFFFFFF80113000` |
+| kernel stack (16 KiB) | `0xFFFFFFFF80113090` – `0xFFFFFFFF80117090` |
+| `bss_end` | `0xFFFFFFFF80150DC0` |
+| `kernel_end` / `kernel_physical_end` | `0xFFFFFFFF80151000` / `0x151000` |
 | VGA text buffer (direct map) | `0xFFFF8000000B8000` |
 | boot PML4 | phys `0x101000` |
 | boot stack | phys `0x106000` – `0x10A000` |
@@ -46,12 +46,12 @@ KERNEL_IMAGE_TO_PHYS(v) ((uint64_t)(v) - KERNEL_VMA)
 
 Translation examples:
 
-- `0xFFFFFFFF8010C3D0` → slot 511, PDPT 510, PD 0, 2 MiB page → phys `0x10C3D0`.
+- `0xFFFFFFFF8010A2C0` → slot 511, PDPT 510, PD 0, 2 MiB page → phys `0x10A2C0`.
 - `0xFFFF8000000B8000` → slot 256, PDPT 0, PD 0 → phys `0xB8000`.
 
 ## Physical memory (PMM)
 
-`src/impl/kernel/pmm.c`.
+`kernel/pmm.c`.
 
 - Bitmap over `MAX_FRAMES = 1<<20` frames = **4 GiB max**. The bitmap is
   128 KiB of static `.bss`.
@@ -69,7 +69,7 @@ Translation examples:
 
 ## Paging API
 
-`src/impl/x86_64/paging.c`, `src/intf/x86_64/paging.h`.
+`arch/x86_64/mm/paging.c`, `include/arch/x86_64/paging.h`.
 
 - `map_page(pml4_phys, virt, phys, flags)`
   - 4 KiB leaves only, physical and virtual must be page aligned.
@@ -96,33 +96,40 @@ Consequences:
 3. Tear-down must free only PML4 0–255 (user leaves + lower-half tables) and
    never the shared upper-half tables.
 
-## Address spaces today
+## Address spaces and user processes
 
-`paging_new_address_space()` exists but is **never called**. Everything runs
-in the boot PML4 (phys `0x101000`).
+Every ring-3 program gets a fresh PML4 from `paging_new_address_space()`
+(lower half empty, upper kernel slots shared). `paging_destroy_address_space()`
+frees the lower-half frames and page tables after the program exits.
 
-### How a "program" runs now
+### How a ring-3 program runs
 
-`src/impl/kernel/module.c`, `src/user/testmod.asm`:
+`kernel/module.c`, `kernel/elf.c`, `kernel/syscall.c`:
 
 1. `find_module(name)` scans Multiboot2 `MODULE` tags, exact match on the
    NUL-terminated cmdline.
-2. The flat blob is copied into freshly allocated frames, zero-padded.
-3. It is mapped at `MODULE_EXEC_BASE + offset` in the **kernel** PML4 with
-   `PTE_PRESENT|PTE_WRITABLE` — upper half, no `PTE_USER`, no `PTE_NX`.
-4. The base address is cast to `void (*)(void)` and called **in ring 0**.
-5. Pages are unmapped and freed on return.
+2. `elf_load()` validates the ELF64 `ET_EXEC`, maps each `PT_LOAD` page with
+   `PTE_USER` and W^X (`PTE_WRITABLE` only for `PF_W`, `PTE_NX` unless `PF_X`),
+   copies file bytes through the direct map, and zeroes BSS.
+3. Four user-stack pages ending at `USER_TOP` are mapped. The initial stack is
+   built in place with `argc`, `argv[]`, and a NULL `envp` terminator; the
+   stack pointer is 16-byte aligned.
+4. The kernel saves the parent PML4, switches to the child PML4, sets
+   `TSS.RSP0` to a per-depth kernel stack (`um_kstacks[4][16 KiB]` in `.bss`),
+   and `usermode_enter()` `iretq`s to ring 3.
+5. Syscalls use `int 0x80` (DPL3 gate). `exit()` and faults long-jump through
+   `usermode_exit()` back to the caller of `usermode_enter()`, restoring the
+   parent PML4 / `TSS.RSP0` for nested synchronous `spawn()`.
+6. `paging_destroy_address_space()` frees the child's frames.
 
-`runmod` is triggered from `shell_input`, which runs inside the keyboard IRQ
-handler (`keyboard.c:255` → `sh.c:100`). Interrupt gates clear `IF`, so the
-module executes with interrupts disabled, in IRQ context. Fine for a tiny
-blob; not usable for a real process that blocks or needs preemption.
+The kernel shell runs in the normal kernel loop (`shell_run`), not in the
+keyboard IRQ. The keyboard IRQ only enqueues events into a ring buffer;
+`read(0)` drains it with `sti; hlt; cli` waiting when empty.
 
-`testmod.asm` uses port I/O (`in`/`out`) for COM1 and writes VGA through the
-direct map. Ring 3 cannot do port I/O (IOPL=0, no I/O bitmap), so user
-programs will need syscalls for output.
+`runmod` still runs a flat blob in ring 0 for recovery testing (`testmod.asm`,
+port I/O to COM1/VGA). Ring-3 programs use syscalls for output instead.
 
-## Proposed userspace map
+## Userspace map
 
 ```
 USER
@@ -134,18 +141,11 @@ USER
 KERNEL (shared)
 0xFFFF800000000000   direct map
 0xFFFF808000000000   KERNEL_HEAP_BASE
-  +0x00000000        kmalloc heap (later)
-  +0x01000000        MODULE_EXEC_BASE (existing staging area)
-  +0x02000000        per-process kernel stacks, stride 0x20000
-                     [S, S+0x1000) guard, [S+0x1000, S+0x20000) stack
-                     rsp0 = S + 0x20000
-0xFFFFFFFF80000000   kernel image
+  +0x01000000        MODULE_EXEC_BASE (ring-0 flat module staging)
+0xFFFFFFFF80000000   kernel image (includes um_kstacks .bss array)
 ```
 
-Slot 257's PDPT is shared, so all kernel stacks are mapped in every address
-space. That is required when switching `CR3` while running on one of them,
-and user code cannot touch them (no `PTE_USER`). Give each process a distinct
-range; other processes seeing the mapping is harmless.
-
-Simplest first version: allocate kernel stacks as frames and use
-`PHYS_TO_VIRT(frame)`. Always mapped, no guard pages.
+`um_kstacks` lives in kernel `.bss` and is mapped in every address space via
+the shared upper-half PML4 entries. Each nesting depth gets its own 16 KiB
+kernel stack; a future process table will replace this static pool with
+per-process allocations and guard pages.

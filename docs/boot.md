@@ -6,10 +6,10 @@ Relevant files:
 
 - `targets/x86_64/linker.ld`
 - `targets/x86_64/iso/boot/grub/grub.cfg`
-- `src/impl/x86_64/boot/header.asm`
-- `src/impl/x86_64/boot/main.asm`
-- `src/impl/x86_64/boot/main64.asm`
-- `src/impl/kernel/main.c`
+- `arch/x86_64/boot/header.asm`
+- `arch/x86_64/boot/main.asm`
+- `arch/x86_64/boot/main64.asm`
+- `kernel/main.c`
 
 ## Stages
 
@@ -24,8 +24,8 @@ header (`e_entry`), not from a fixed convention.
 | `setup_page_tables` | 32-bit | | builds five tables at physical `0x101000..0x106000` |
 | `enable_paging` | 32-bit | | `CR3 = 0x101000`, `CR4.PAE`, `EFER.LME|NXE`, `CR0.PG|WP` |
 | `long_mode_start` | 64-bit | `0x100020` (low) | zero `ss/ds/es/fs/gs`, `jmp higher_half` |
-| `higher_half` | 64-bit | `0xFFFFFFFF8010C3D0` | clear `.bss`, `rsp = kernel_stack_top`, `call kernel_main` |
-| `kernel_main` | 64-bit | `0xFFFFFFFF8010C406` | init sequence below |
+| `higher_half` | 64-bit | `0xFFFFFFFF8010A2C0` | clear `.bss`, `rsp = kernel_stack_top`, `call kernel_main` |
+| `kernel_main` | 64-bit | `0xFFFFFFFF8010CA27` | init sequence below |
 
 The boot GDT is a throwaway used only for the far jump into long mode. The
 real GDT is built by `gdt_init()` and reuses the same selector numbers
@@ -50,7 +50,7 @@ PML4[511] -> pdpt_kernel   -> pd   virt 0xFFFFFFFF80000000 + p   (kernel image)
 
 ## `kernel_main` init order
 
-From `src/impl/kernel/main.c`:
+From `kernel/main.c`:
 
 ```
 console_init()       serial_init(), vga_init()
@@ -59,10 +59,10 @@ idt_init()           PIC remap, 48 stubs, lidt
 mb2_init()           store info phys, switch pointer to direct map
 pmm_init()           bitmap from Multiboot mmap, reserve kernel/mb2/modules
 paging_init()        extend direct map, create PML4[257], drop PML4[0]
-printf(banner)
-keyboard_init()
+module_run_elf("hello")  boot-time ring-3 smoke test
+keyboard_init()      register IRQ1 handler in IDT
 interrupts_enable()  sti
-sh()                 never returns; hlt loop
+shell_run()          never returns; waits on keyboard events
 ```
 
 Ordering constraints:

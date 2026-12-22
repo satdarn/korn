@@ -7,9 +7,38 @@ shell. Everything here was derived from the source and from the linked
 - [boot.md](boot.md) — boot sequence from GRUB to `kernel_main`, page-table
   setup, init order.
 - [memory.md](memory.md) — virtual/physical layout, PMM and paging API,
-  address spaces, how a "program" runs today.
+  address spaces, how a program runs today.
+- [syscalls.md](syscalls.md) — syscall ABI, initial user stack layout, fault
+  and exit-code conventions, and the synchronous spawn model.
 - [roadmap.md](roadmap.md) — gaps, target design (ring 3, syscalls, ELF),
   milestones M0–M6, known bugs and risks.
+
+Project overview and build/run instructions are in the top-level
+[README.md](../README.md).
+
+## Repository layout
+
+```
+include/
+  abi/           shared kernel/userspace ABI (syscall numbers, future structs)
+  arch/x86_64/   architecture interfaces (GDT, IDT, paging, CPU, drivers)
+  kernel/        portable kernel interfaces (console, pmm, elf, module, shell)
+  lib/           freestanding helpers (printf, string, bool, color)
+  user/          userspace runtime interface (user.h)
+arch/x86_64/
+  boot/          Multiboot2 header and 32/64-bit entry stubs
+  cpu/           GDT/TSS, IDT/ISRs, ring-3 entry/exit
+  drivers/       keyboard, PIC, PS/2, PIT/RTC, serial, VGA, port I/O
+  mm/            paging and address spaces
+kernel/          portable kernel core (main, shell, syscall, ELF, modules, pmm)
+lib/             kernel libc implementation
+user/
+  lib/           crt0 and syscall wrappers
+  bin/           demo ELF programs (hello, echo, cat, fault, ush)
+  testmod.asm    ring-0 flat module test
+targets/x86_64/  linker scripts and GRUB ISO tree
+docs/
+```
 
 Addresses drift as the kernel grows. To refresh the symbol table:
 
@@ -19,5 +48,8 @@ readelf -lW dist/x86_64/kernel.bin
 nm dist/x86_64/kernel.bin | sort
 ```
 
-Status: pre-userspace. The kernel runs a ring-0 shell and can execute flat
-binaries in ring 0. There is no ELF loader, no ring 3, and no syscalls yet.
+Status: ring-3 ELF programs in per-process address spaces with `int 0x80`
+syscalls (`read`, `write`, `exit`, `getpid`, synchronous `spawn`), a kernel
+launcher shell (`shell_run`), and a userspace shell (`user/bin/ush.c`) that can
+spawn other ring-3 programs. Next: a ramdisk with file syscalls, then real
+schedulable processes.
