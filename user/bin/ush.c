@@ -49,8 +49,12 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (u_strcmp(args[0], "help") == 0) {
-			u_puts("builtins: help, exit\n");
-			u_puts("programs: hello, echo, cat, fault, ush\n");
+			u_puts("builtins: help, clear, exit\n");
+			u_puts("programs: hello, echo, cat, clear, ls, fault, ush\n");
+			continue;
+		}
+		if (u_strcmp(args[0], "clear") == 0) {
+			u_clear();
 			continue;
 		}
 		long ret = sys_spawn(args[0], args);

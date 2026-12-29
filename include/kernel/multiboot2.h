@@ -73,6 +73,8 @@ struct mb2_tag_framebuffer_info {
 void mb2_init(uint64_t info_addr);
 const struct mb2_tag *mb2_find_tag(uint32_t type);
 const struct mb2_tag *mb2_find_tag_from(const struct mb2_tag *after, uint32_t type);
+const struct mb2_tag_module *find_module(const char *name);
 uint64_t mb2_info_start(void);
 uint64_t mb2_info_end(void);
 void mb2_dump_mmap(void);
+

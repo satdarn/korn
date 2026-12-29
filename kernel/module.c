@@ -10,25 +10,15 @@
 #include "arch/x86_64/paging.h"
 #include "arch/x86_64/gdt.h"
 #include "kernel/elf.h"
+#include "kernel/ramdisk.h"
 #include "arch/x86_64/usermode.h"
 #include "kernel/syscall.h"
 
-/* A small kernel-virtual region for executable module code. */
-#define MODULE_EXEC_BASE (KERNEL_HEAP_BASE + 0x100000ULL)
-#define MODULE_MAX_PAGES 16
-#define MODULE_MAX_SIZE (FRAME_SIZE * MODULE_MAX_PAGES)
-
-#define ELF_MODULE_MAX_SIZE (8ULL * 1024 * 1024)
-#define USER_STACK_PAGES 4
-#define ARG_MAX 16
-#define ARG_LEN_MAX 128
-#define UM_MAX_DEPTH 4
-#define UM_KSTACK_SIZE (FRAME_SIZE * 4)
 static uint8_t um_kstacks[UM_MAX_DEPTH][UM_KSTACK_SIZE] __attribute__((aligned(16)));
 
 typedef void (*module_entry_fn)(void);
 
-static const struct mb2_tag_module *find_module(const char *name) {
+const struct mb2_tag_module *find_module(const char *name) {
 	const size_t cmdline_offset = offsetof(struct mb2_tag_module, cmdline);
 	const size_t name_len = strlen(name);
 
@@ -83,8 +73,7 @@ static uint64_t user_stack_base(void) {
 	return USER_TOP - (uint64_t)USER_STACK_PAGES * FRAME_SIZE;
 }
 
-static int user_stack_write(uint64_t frames[USER_STACK_PAGES], uint64_t vaddr,
-							const void *src, size_t len) {
+static int user_stack_write(uint64_t frames[USER_STACK_PAGES], uint64_t vaddr, const void *src, size_t len) {
 	uint64_t base = user_stack_base();
 	if (vaddr < base || len > USER_TOP - vaddr) {
 		return -1;
@@ -106,8 +95,7 @@ static int user_stack_write(uint64_t frames[USER_STACK_PAGES], uint64_t vaddr,
 	return 0;
 }
 
-static int build_user_stack(uint64_t frames[USER_STACK_PAGES], int argc,
-							const char *const argv[], uint64_t *rsp_out) {
+static int build_user_stack(uint64_t frames[USER_STACK_PAGES], int argc, const char *const argv[], uint64_t *rsp_out) {
 	uint64_t stack_base = user_stack_base();
 	uint64_t sp = USER_TOP - 16;
 	uint64_t arg_addrs[ARG_MAX];
@@ -152,6 +140,24 @@ static int build_user_stack(uint64_t frames[USER_STACK_PAGES], int argc,
 	return 0;
 }
 
+static const struct ramdisk_file *ramdisk_lookup_program(const char *name) {
+	const struct ramdisk_file *file = ramdisk_find(name);
+	if (file != NULL || name[0] == '/')
+		return file;
+
+	char path[PATH_BUF];
+	int n = snprintf(path, sizeof(path), "/bin/%s", name);
+	if (n >= 0 && (size_t)n < sizeof(path)) {
+		file = ramdisk_find(path);
+		if (file != NULL)
+			return file;
+	}
+	n = snprintf(path, sizeof(path), "/%s", name);
+	if (n >= 0 && (size_t)n < sizeof(path))
+		file = ramdisk_find(path);
+	return file;
+}
+
 static int elf_run_argv(const char *name, int argc, const char *const argv[]) {
 	const char *synthetic[1];
 	if (argc <= 0 || argv == NULL) {
@@ -168,22 +174,34 @@ static int elf_run_argv(const char *name, int argc, const char *const argv[]) {
 		printf("elf: spawn nesting too deep\n");
 		return -1;
 	}
-	const struct mb2_tag_module *mod = find_module(name);
-	if (mod == NULL) {
-		printf("elf: '%s' not found\n", name);
-		return -1;
+	const void *image = NULL;
+	uint64_t size = 0;
+	const struct ramdisk_file *file = ramdisk_lookup_program(name);
+	if (file != NULL) {
+		image = file->data;
+		size = file->size;
+	} else {
+		const struct mb2_tag_module *mod = find_module(name);
+		if (mod == NULL) {
+			printf("elf: '%s' not found\n", name);
+			return -1;
+		}
+		if (mod->mod_end <= mod->mod_start) {
+			printf("elf: '%s' is empty\n", name);
+			return -1;
+		}
+		image = (const void *)PHYS_TO_VIRT(mod->mod_start);
+		size = (uint64_t)mod->mod_end - mod->mod_start;
 	}
-	if (mod->mod_end <= mod->mod_start) {
+	if (size == 0) {
 		printf("elf: '%s' is empty\n", name);
 		return -1;
 	}
-	uint64_t size = (uint64_t)mod->mod_end - mod->mod_start;
 	if (size > ELF_MODULE_MAX_SIZE) {
 		printf("elf: '%s' is too large (%lu bytes)\n", name, (unsigned long)size);
 		return -1;
 	}
 
-	const void *image = (const void *)PHYS_TO_VIRT(mod->mod_start);
 	uint64_t pml4 = paging_new_address_space();
 	if (pml4 == 0) {
 		printf("elf: out of frames\n");
@@ -242,8 +260,7 @@ void module_list(void) {
 		if (mod->mod_end <= mod->mod_start) {
 			continue;
 		}
-		printf("  %s (%lu bytes)\n", mod->cmdline,
-			   (unsigned long)((uint64_t)mod->mod_end - mod->mod_start));
+		printf("  %s (%lu bytes)\n", mod->cmdline, (unsigned long)((uint64_t)mod->mod_end - mod->mod_start));
 	}
 }
 

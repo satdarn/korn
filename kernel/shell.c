@@ -7,6 +7,7 @@
 #include "kernel/module.h"
 #include "arch/x86_64/paging.h"
 #include "kernel/pmm.h"
+#include "kernel/ramdisk.h"
 
 #define LINE_MAX 74
 #define MAX_ARGS 12
@@ -84,8 +85,16 @@ static void run_command(char *line) {
 		printf("commands: help, clear, echo, meminfo, progs, run <elf> [args...], ush, runmod [name]\n");
 	} else if (strcmp(argv[0], "clear") == 0) {
 		console_clear();
-	} else if (strcmp(argv[0], "progs") == 0 || strcmp(argv[0], "ls") == 0) {
+	} else if (strcmp(argv[0], "progs") == 0) {
 		module_list();
+	} else if (strcmp(argv[0], "ls") == 0) {
+		printf("ramdisk:\n");
+		for (uint64_t i = 0; i < ramdisk_count(); i++) {
+			struct ramdisk_file *file = ramdisk_entry(i);
+			printf("%s (%lu bytes)\n",
+				   file->path,
+				   (unsigned long)file->size);
+		}
 	} else if (strcmp(argv[0], "run") == 0 || strcmp(argv[0], "elf") == 0) {
 		if (argc < 2) {
 			printf("usage: %s <elf> [args...]\n", argv[0]);
@@ -164,6 +173,11 @@ static void handle_event(struct KeyboardEvent event) {
 	}
 	if (event.extended) {
 		handle_extended(event);
+		return;
+	}
+	if ((event.modifiers & KEYBOARD_MODIFIER_CTRL) && event.code == KEY_CODE_L) {
+		console_clear();
+		redraw_line();
 		return;
 	}
 	if (event.code == KEY_CODE_ENTER) {

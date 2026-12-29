@@ -5,4 +5,5 @@ dist/
 # Generated boot images copied into the GRUB iso tree
 targets/x86_64/iso/boot/kernel.bin
 targets/x86_64/iso/boot/testmod.bin
+targets/x86_64/iso/boot/initrd.tar
 targets/x86_64/iso/boot/*.elf

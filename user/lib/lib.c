@@ -3,6 +3,14 @@
 #include "user/user.h"
 #include "abi/syscall.h"
 
+static long syscall1(long nr, long a) {
+	long ret;
+	__asm__ volatile("int $0x80"
+			 : "=a"(ret)
+			 : "a"(nr), "D"(a)
+			 : "memory");
+	return ret;
+}
 static long syscall2(long nr, long a, long b) {
 	long ret;
 	__asm__ volatile("int $0x80"
@@ -42,6 +50,25 @@ void sys_exit(long code) {
 	for (;;) {
 		__asm__ volatile("hlt");
 	}
+}
+
+long sys_open(const char *path, long flags){
+	return syscall2(SYS_open, (long)path, (long)flags);
+}
+
+long sys_readdir(long fd, void* buf, unsigned long len) {
+	return syscall3(SYS_readdir, (long)fd, (long)buf, (long)len);
+}
+long sys_close(long fd) {
+	return syscall1(SYS_close, (long)fd);
+}
+
+long sys_clear(void) {
+	return syscall2(SYS_clear, 0, 0);
+}
+
+void u_clear(void) {
+	sys_clear();
 }
 
 size_t u_strlen(const char *s) {
