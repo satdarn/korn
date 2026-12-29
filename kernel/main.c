@@ -22,7 +22,8 @@ void kernel_main(uint64_t mb_info_addr) {
 	mb2_init(mb_info_addr);
 	pmm_init();
 	paging_init();
-	ramdisk_init();
+	if (ramdisk_init() != 0)
+		printf("ramdisk: unavailable, file syscalls disabled\n");
 	keyboard_init();
 	interrupts_enable();
 	shell_run();

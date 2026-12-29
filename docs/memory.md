@@ -33,12 +33,14 @@ KERNEL_IMAGE_TO_PHYS(v) ((uint64_t)(v) - KERNEL_VMA)
 | `KERNEL_VMA` | `0xFFFFFFFF80000000` |
 | `kernel_physical_start` | `0x100000` |
 | `.text` | `0xFFFFFFFF8010A000` (phys `0x10A000`) |
-| `.rodata` | `0xFFFFFFFF80111000` (phys `0x111000`) |
-| `.data` | `0xFFFFFFFF80112000` |
-| `bss_start` | `0xFFFFFFFF80113000` |
-| kernel stack (16 KiB) | `0xFFFFFFFF80113090` – `0xFFFFFFFF80117090` |
-| `bss_end` | `0xFFFFFFFF80150DC0` |
-| `kernel_end` / `kernel_physical_end` | `0xFFFFFFFF80151000` / `0x151000` |
+| `.rodata` | `0xFFFFFFFF80112000` (phys `0x112000`) |
+| `.data` | `0xFFFFFFFF80113000` |
+| `bss_start` | `0xFFFFFFFF80114000` |
+| kernel stack (16 KiB) | `0xFFFFFFFF80114090` – `0xFFFFFFFF80118090` |
+| `um_kstacks` (4 × 16 KiB) | `0xFFFFFFFF80122720` – `0xFFFFFFFF80132720` |
+| ramdisk `files[64]` table | `0xFFFFFFFF801327A0` |
+| `bss_end` | `0xFFFFFFFF80156FE0` |
+| `kernel_end` / `kernel_physical_end` | `0xFFFFFFFF80157000` / `0x157000` |
 | VGA text buffer (direct map) | `0xFFFF8000000B8000` |
 | boot PML4 | phys `0x101000` |
 | boot stack | phys `0x106000` – `0x10A000` |
@@ -58,14 +60,37 @@ Translation examples:
 - `pmm_init` marks everything used, frees `AVAILABLE` mmap ranges, then
   reserves:
   - `0x0 – 0x100000` (low memory)
-  - `[kernel_physical_start, kernel_physical_end)` = `0x100000 – 0x13F000`
+  - `[kernel_physical_start, kernel_physical_end)` = `0x100000 – 0x157000`
   - the Multiboot2 info blob
-  - every Multiboot module (so ELF/flat images stay valid)
+  - every Multiboot module (so ELF/flat images and the `initrd` archive stay
+    valid)
 - `pmm_alloc_frame()` returns a **physical** address; `0` means failure.
   Frame 0 is never free, so 0 is a safe sentinel.
 - `pmm_max_phys()` is the end of the highest usable region; the direct map is
   sized from it.
 - No zeroing on alloc, no refcounts, no page-table bookkeeping.
+
+## Ramdisk storage
+
+`kernel/ramdisk.c` parses the `initrd` Multiboot module into a static table in
+kernel `.bss`:
+
+```c
+struct ramdisk_file files[RAMDISK_MAX_FILE]; /* 64 entries */
+```
+
+Each entry holds a normalized `path[257]`, a `data` pointer, a `size`, and an
+`is_dir` flag. Regular-file data points directly into the direct-mapped
+`initrd` module memory; no contents are copied, so PMM must keep module memory
+reserved for the lifetime of the kernel. The parser accepts ustar regular
+files (`'0'`) and directories (`'5'`), synthesizes missing parent directory
+entries from file paths, and always registers `/`. Directory entries and
+synthesized directories are stored in the same flat table used by
+`ramdisk_find()` and `readdir`.
+
+The rootfs archive is staged from `rootfs/` plus the userspace ELFs under
+`/bin` during the build. The table is fixed-size and requires no kernel heap;
+see [syscalls.md](syscalls.md) for the ramdisk syscall and fd interface.
 
 ## Paging API
 
@@ -104,10 +129,13 @@ frees the lower-half frames and page tables after the program exits.
 
 ### How a ring-3 program runs
 
-`kernel/module.c`, `kernel/elf.c`, `kernel/syscall.c`:
+`kernel/module.c`, `kernel/ramdisk.c`, `kernel/elf.c`, `kernel/syscall.c`:
 
-1. `find_module(name)` scans Multiboot2 `MODULE` tags, exact match on the
-   NUL-terminated cmdline.
+1. `ramdisk_lookup_program(name)` checks the ramdisk first (exact path, then
+   `/bin/<name>` and `/<name>` for relative names). If no ramdisk entry is
+   found, `find_module(name)` scans Multiboot2 `MODULE` tags for an exact
+   match on the NUL-terminated cmdline. The returned ramdisk entry or module
+   provides the ELF image bytes.
 2. `elf_load()` validates the ELF64 `ET_EXEC`, maps each `PT_LOAD` page with
    `PTE_USER` and W^X (`PTE_WRITABLE` only for `PF_W`, `PTE_NX` unless `PF_X`),
    copies file bytes through the direct map, and zeroes BSS.
@@ -142,10 +170,10 @@ KERNEL (shared)
 0xFFFF800000000000   direct map
 0xFFFF808000000000   KERNEL_HEAP_BASE
   +0x01000000        MODULE_EXEC_BASE (ring-0 flat module staging)
-0xFFFFFFFF80000000   kernel image (includes um_kstacks .bss array)
+0xFFFFFFFF80000000   kernel image (includes um_kstacks and ramdisk table in .bss)
 ```
 
-`um_kstacks` lives in kernel `.bss` and is mapped in every address space via
-the shared upper-half PML4 entries. Each nesting depth gets its own 16 KiB
-kernel stack; a future process table will replace this static pool with
-per-process allocations and guard pages.
+`um_kstacks` and the ramdisk `files[]` table live in kernel `.bss` and are
+mapped in every address space via the shared upper-half PML4 entries. Each
+nesting depth gets its own 16 KiB kernel stack; a future process table will
+replace this static pool with per-process allocations and guard pages.

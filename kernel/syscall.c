@@ -142,14 +142,13 @@ static long sys_write(uint64_t fd, uint64_t buf, uint64_t len) {
 }
 
 static long sys_read(uint64_t fd, uint64_t buf, uint64_t len) {
-	if (len == 0 || !user_mem_ok(buf, len)) {
-		return -1;
-	}
 	char *p = (char *)buf;
-	uint64_t i = 0;
 	if (fd == 0) {
-		if (len == 0 || !user_mem_ok(buf, len))
+		if (len == 0)
+			return 0;
+		if (!user_mem_ok(buf, len))
 			return -1;
+		uint64_t i = 0;
 		while (i < len) {
 			struct KeyboardEvent event;
 			keyboard_wait_event(&event);
@@ -328,8 +327,6 @@ void syscall_dispatch(struct InterruptFrame *frame) {
 void fd_table_free(uint64_t depth) {
 	if (depth > UM_MAX_DEPTH)
 		return;
-	for (int i = 0; i < FD_MAX; i++) {
-		fd_table[depth][i].kind = FD_FREE;
-		fd_table[depth][i].offset = 0;
-	}
+	for (int i = 0; i < FD_MAX; i++)
+		memset(&fd_table[depth][i], 0, sizeof(fd_table[depth][i]));
 }

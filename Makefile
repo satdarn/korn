@@ -102,13 +102,11 @@ build-x86_64: $(KERNEL_BIN) $(modules) $(RAM_DISK)
 	@mkdir -p $(ISO_DIR)/boot
 	cp $(KERNEL_BIN) $(ISO_DIR)/boot/kernel.bin
 	cp $(BUILD_DIR)/testmod.bin $(ISO_DIR)/boot/testmod.bin
-	for p in $(user_programs); do cp $(BUILD_DIR)/user/bin/$$p.elf $(ISO_DIR)/boot/$$p.elf; done
 	cp $(RAM_DISK) $(ISO_DIR)/boot/initrd.tar
 	$(GRUB) /usr/lib/grub/i386-pc -o $(DIST_DIR)/kernel.iso $(ISO_DIR)
 
 clean:
 	rm -f $(ISO_DIR)/boot/kernel.bin $(ISO_DIR)/boot/testmod.bin $(ISO_DIR)/boot/initrd.tar
-	for p in $(user_programs); do rm -f $(ISO_DIR)/boot/$$p.elf; done
 	rm -rf build dist
 
 -include $(shell find build -name '*.d' 2>/dev/null)

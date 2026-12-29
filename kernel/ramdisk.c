@@ -55,25 +55,25 @@ static bool verify_checksum(const uint8_t *header, uint64_t stored) {
 }
 
 static struct ramdisk_file *ramdisk_find_or_add_dir(const char *path) {
-	struct ramdisk_file *exisiting = ramdisk_find(path);
-	if (exisiting)
-		return exisiting;
-	struct ramdisk_file *new_dir = &files[file_count++];
-	memset(new_dir, 0, sizeof(new_dir));
+	struct ramdisk_file *existing = ramdisk_find(path);
+	if (existing)
+		return existing->is_dir ? existing : NULL;
 	size_t len = strlen(path);
-	if (len > PATH_BUF)
+	if (len == 0 || len + 1 > PATH_BUF)
 		return NULL;
+	if (file_count >= RAMDISK_MAX_FILE)
+		return NULL;
+	struct ramdisk_file *new_dir = &files[file_count++];
+	memset(new_dir, 0, sizeof(*new_dir));
 	memcpy(new_dir->path, path, len + 1);
 	new_dir->is_dir = true;
-	new_dir->data = NULL;
-	new_dir->size = 0;
 	return new_dir;
 }
 
 static bool ramdisk_ensure_parent_dir(const char *path) {
 	char tmp[PATH_BUF];
 	size_t len = strlen(path);
-	if (len > PATH_BUF)
+	if (len + 1 > PATH_BUF)
 		return false;
 	memcpy(tmp, path, len + 1);
 	for (size_t i = 1; i < len; i++) {
@@ -85,6 +85,22 @@ static bool ramdisk_ensure_parent_dir(const char *path) {
 		}
 		tmp[i] = '/';
 	}
+	return true;
+}
+
+static bool normalize_path(const uint8_t *name, char *out, size_t out_sz) {
+	size_t len = strlen((const char *)name);
+	if (len == 0)
+		return false;
+	size_t lead = (name[0] == '/') ? 0 : 1;
+	if (lead + len + 1 > out_sz)
+		return false;
+	if (lead)
+		out[0] = '/';
+	memcpy(out + lead, name, len + 1);
+	size_t total = lead + len;
+	while (total > 1 && out[total - 1] == '/')
+		out[--total] = '\0';
 	return true;
 }
 
@@ -112,59 +128,45 @@ int ramdisk_init(void) {
 	for (;;) {
 		int rc = tar_next(&ctx, &m);
 		if (rc == 0)
-			break; /* end-of-archive zero block */
+			break;
 		if (rc < 0) {
 			printf("ramdisk: malformed archive\n");
-			return -1;
+			goto fail;
 		}
 		if (m.typeflag == '0') {
-			if (file_count >= RAMDISK_MAX_FILE)
-				break;
-			size_t name_len = strlen((const char *)m.name);
-			if (name_len == 0)
+			char path[PATH_BUF];
+			if (!normalize_path(m.name, path, PATH_BUF))
 				continue;
-			char *dst = files[file_count].path;
-			if (m.name[0] == '/') {
-				if (name_len + 1 > PATH_BUF)
-					continue;
-				memcpy(dst, m.name, name_len + 1);
-			} else {
-				if (name_len + 2 > PATH_BUF)
-					continue;
-				dst[0] = '/';
-				memcpy(dst + 1, m.name, name_len + 1);
+			if (file_count >= RAMDISK_MAX_FILE) {
+				printf("ramdisk: table full\n");
+				break;
 			}
-			if (!ramdisk_ensure_parent_dir(dst)) {
-				return -1;
+			if (!ramdisk_ensure_parent_dir(path)) {
+				goto fail;
 			}
-			files[file_count].data = buf + m.data_offset;
-			files[file_count].size = m.size;
-			files[file_count].is_dir = false;
-			file_count++;
+			if (ramdisk_find(path) != NULL)
+				continue; /* duplicate entry */
+			struct ramdisk_file *f = &files[file_count++];
+			memset(f, 0, sizeof(*f));
+			memcpy(f->path, path, strlen(path) + 1);
+			f->data = buf + m.data_offset;
+			f->size = m.size;
+			f->is_dir = false;
 		} else if (m.typeflag == '5') {
-			if (file_count >= RAMDISK_MAX_FILE)
-				break;
-			size_t name_len = strlen((const char *)m.name);
-			char tmp[PATH_BUF];
-			if (name_len == 0)
+			char path[PATH_BUF];
+			if (!normalize_path(m.name, path, PATH_BUF))
 				continue;
-			if (m.name[0] == '/') {
-				if (name_len + 1 > PATH_BUF)
-					continue;
-				memcpy(tmp, m.name, name_len + 1);
-			} else {
-				if (name_len + 2 > PATH_BUF)
-					continue;
-				tmp[0] = '/';
-				memcpy(tmp + 1, m.name, name_len + 1);
-			}
-			if(tmp[name_len] == '/') tmp[name_len] = '\0';
-			if (!ramdisk_find_or_add_dir(tmp)) {
-				return -1;
-			}
+			if (!ramdisk_ensure_parent_dir(path))
+				goto fail;
+			if (!ramdisk_find_or_add_dir(path))
+				goto fail;
 		}
 	}
 	return 0;
+fail:
+	memset(&files, 0, sizeof(files));
+	file_count = 0;
+	return -1;
 }
 
 static int tar_next(struct tar_ctx *ctx, struct tar_member *m) {

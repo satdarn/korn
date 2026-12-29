@@ -5,7 +5,7 @@ then grow that into a shell that spawns other programs.
 
 ## Current state
 
-Milestones M0–M4 are implemented:
+Milestones M0–M5 are implemented:
 
 - Multiboot2 boot, long mode, higher-half kernel.
 - Physical frame allocator, 4-level paging, direct map, address-space
@@ -16,14 +16,26 @@ Milestones M0–M4 are implemented:
   spaces, 4-page user stacks with `argc`/`argv`.
 - Ring-3 entry/exit with per-depth kernel stacks and synchronous nested
   `spawn`.
-- Syscalls: `read`, `write`, `exit`, `getpid`, `spawn`.
+- Syscalls: `read`, `write`, `exit`, `getpid`, `spawn`, `open`, `readdir`,
+  `close`, `clear`.
 - User fault isolation (`exit` code `128 + vector`), no frame leaks.
 - Deferred kernel launcher shell (`shell_run`), user runtime (`crt0` + lib),
   and a ring-3 shell (`ush`) with demo programs.
+- Ustar ramdisk built as `dist/x86_64/initrd.tar` from `rootfs/` plus the
+  userspace ELFs under `/bin`, loaded as the `initrd` Multiboot module and
+  parsed into a static flat table (`RAMDISK_MAX_FILE = 64`) with regular
+  files, explicit directories, and synthesized parent directories.
+- Ramdisk syscalls and a per-depth fd table (`FD_MAX = 16`, dynamic fds 3–15),
+  plus ramdisk-first program resolution with Multiboot module fallback.
+- Userspace `cat` reads ramdisk files, `clear` clears the console, and
+  `ls [path]` lists ramdisk directories.
+- Ramdisk table construction hardened (bounds/capacity checks, duplicate
+  rejection, path normalization, cleanup on error), child fd tables freed on
+  return, directory entries rejected by program lookup, and per-program
+  `module2` boot modules removed.
 
 Still missing:
 
-- Ramdisk and file syscalls (`open`/`read`/`close`, `ls`, `cat` from files).
 - Real schedulable processes: timer IRQ, preemption, process table,
   `fork`/`execve`/`wait`.
 - `SYSCALL`/`SYSRET` (currently `int 0x80`).
@@ -33,10 +45,9 @@ Still missing:
 
 | # | Missing piece | Blocks |
 |---|---|---|
-| 1 | Ramdisk + `open`/`read`/`close` | programs without per-module grub lines |
-| 2 | Auto-launch userspace shell at boot | usable shell without `run ush` |
+| 1 | Auto-launch userspace shell at boot | usable shell without `run ush` |
 | 3 | Process table + timer preemption | background jobs, `wait`, `fork` |
-| 4 | Per-process fd table | multiple open files / pipes later |
+| 4 | Per-process fd table lifecycle | multiple open files / inheritance / pipes later |
 | 5 | Fault-safe user copies | returning `EFAULT` instead of panicking |
 | 6 | Kernel heap | dynamic process/stack structures |
 | 7 | `SYSCALL`/`SYSRET` | faster syscall path (ABI unchanged) |
@@ -155,13 +166,18 @@ return in `rax` (negative errno). `int 0x80` first; IDT entry must be
 
 | # | name | args | notes |
 |---|---|---|---|
-| 0 | `read` | fd, buf, n | fd 0 = keyboard ring buffer |
+| 0 | `read` | fd, buf, n | fd 0 = keyboard ring buffer; ramdisk file fds >= 3 |
 | 1 | `write` | fd, buf, n | fd 1 = console (`console_write`) |
 | 2 | `exit` | code | `usermode_exit(code)` |
-| 3 | `getpid` | | |
-| 4 | `spawn` | path, argv | synchronous nested execution (first version) |
-| 5 | `wait` | pid, *status | only with a scheduler |
-| 6+ | `open/read/close` | | ramdisk, later |
+| 3 | `getpid` | | spawn nesting depth for now |
+| 4 | `spawn` | path, argv | synchronous nested execution; ramdisk then boot-module lookup |
+| 5 | `open` | path, flags | flags must be 0; ramdisk file/directory -> fd >= 3 |
+| 6 | `readdir` | fd, buf, n | directory fd; NUL-terminated direct child name; returns length, 0 at EOF, `-1` on error |
+| 7 | `close` | fd | close dynamic ramdisk fd |
+| 8 | `clear` | | clear VGA console |
+
+A future `wait` syscall is still unallocated. All current errors return `-1`;
+distinct negative errno values are not implemented yet.
 
 `copy_from_user` / `copy_to_user`: check `ptr < USER_TOP`,
 `ptr + len >= ptr`, `ptr + len <= USER_TOP`, then copy while the user CR3 is
@@ -222,13 +238,26 @@ active. Never dereference an unchecked user pointer.
 - Kernel shell gets `run sh`; later auto-spawn at boot.
 - Accept: `run sh` → `korn$ ` → `echo hi` → child prints → prompt returns.
 
-### M5 — Programs without boot-module names
+### M5 — Programs without boot-module names (complete)
 
-- Build a `tar` (ustar) ramdisk as a module, parse it in the kernel, resolve
-  names.
-- `open/read/close`; add `ls` and `cat` ELFs.
-- Accept: `ls` lists entries, `cat /etc/motd` works, no per-program `module2`
-  lines.
+- Build `dist/x86_64/initrd.tar` as a ustar archive from `rootfs/` plus the
+  userspace ELFs under `/bin`, load it as the `initrd` Multiboot module, and
+  parse it in the kernel (`kernel/ramdisk.c`, `include/kernel/ramdisk.h`).
+- Store regular files (`'0'`) and directories (`'5'`) in a flat table,
+  synthesize parent directories, and register `/`. Paths are normalized
+  consistently, entries are deduplicated, capacity/bounds checks are enforced,
+  and a failed parse clears the partial table.
+- Implement `open`/`read`/`readdir`/`close`/`clear` syscalls and user
+  wrappers, with dynamic fds in a per-depth table (`FD_MAX = 16`).
+- Resolve programs ramdisk-first (`name`, `/bin/name`, `/name`) with
+  Multiboot module fallback, skipping directory entries; free the child fd
+  table on return from `usermode_enter()`.
+- Implement `cat` file reading, `clear`, and `ls [path]`.
+- Keep only `initrd` and `testmod` as boot modules; user ELFs are no longer
+  staged into the ISO tree as boot modules.
+
+Acceptance: `ls` lists entries, `cat /etc/motd` works, no per-program
+`module2` lines.
 
 ### M6 — Real processes
 
@@ -275,3 +304,16 @@ Remaining:
     the consumer is too slow.
 13. **Synchronous spawn runs ring 3 with `IF=0`** — interrupts are only
     enabled while waiting in `read(0)`; timer preemption comes with M6.
+
+Resolved during M5:
+
+- Ramdisk table construction: parent synthesis no longer overwrites file
+  slots, bounds/capacity checks are in place, directory paths are normalized,
+  and parse errors clear the partial table.
+- Child fd tables are freed when a child returns from `usermode_enter()`.
+- Program lookup rejects directory entries.
+- `ls` is implemented using `open`/`readdir`/`close`.
+- Legacy per-program boot modules are removed from `grub.cfg` and the
+  Makefile; only `initrd` and `testmod` remain.
+- `ramdisk_init()` failure is reported by `kernel_main`; file reads accept
+  `len == 0` and validate only the clamped copy range.

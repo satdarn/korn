@@ -10,6 +10,7 @@ Relevant files:
 - `arch/x86_64/boot/main.asm`
 - `arch/x86_64/boot/main64.asm`
 - `kernel/main.c`
+- `kernel/ramdisk.c`
 
 ## Stages
 
@@ -59,7 +60,7 @@ idt_init()           PIC remap, 48 stubs, lidt
 mb2_init()           store info phys, switch pointer to direct map
 pmm_init()           bitmap from Multiboot mmap, reserve kernel/mb2/modules
 paging_init()        extend direct map, create PML4[257], drop PML4[0]
-module_run_elf("hello")  boot-time ring-3 smoke test
+ramdisk_init()       parse the ustar `initrd` module into the static table
 keyboard_init()      register IRQ1 handler in IDT
 interrupts_enable()  sti
 shell_run()          never returns; waits on keyboard events
@@ -72,6 +73,28 @@ Ordering constraints:
   identity map is dropped later.
 - After `paging_init`, all device access must use the direct map. `vga.c`
   already caches `PHYS_TO_VIRT(0xB8000)`.
+- `ramdisk_init` reads the `initrd` module through `PHYS_TO_VIRT` and requires
+  the extended direct map created by `paging_init`. If it fails it reports the
+  error and clears the partially built table; `kernel_main` logs that file
+  syscalls are unavailable and continues to the recovery shell.
+
+## Boot modules and ramdisk
+
+`grub.cfg` currently loads:
+
+- `initrd` — `build/x86_64/rootfs` plus the userspace ELFs under `/bin`,
+  packed as a ustar archive (`dist/x86_64/initrd.tar`).
+- `testmod` — ring-0 flat module used by `runmod`.
+
+All user programs (`hello`, `echo`, `cat`, `clear`, `fault`, `ls`, `ush`)
+are loaded from the ramdisk under `/bin`; there are no per-program boot
+modules.
+
+`ramdisk_init()` parses the `initrd` module into `files[RAMDISK_MAX_FILE]`,
+stores regular files as pointers into the direct-mapped module memory, records
+explicit directories, and synthesizes parent directories. Program lookup in
+`kernel/module.c` checks the ramdisk first and then falls back to a Multiboot2
+module whose command line exactly matches the requested name.
 
 ## Memory at handoff
 

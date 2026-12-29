@@ -140,21 +140,25 @@ static int build_user_stack(uint64_t frames[USER_STACK_PAGES], int argc, const c
 	return 0;
 }
 
-static const struct ramdisk_file *ramdisk_lookup_program(const char *name) {
-	const struct ramdisk_file *file = ramdisk_find(name);
-	if (file != NULL || name[0] == '/')
-		return file;
+static const struct ramdisk_file *lookup_program_path(const char *name) {
+	struct ramdisk_file *file = ramdisk_find(name);
+	return (file != NULL && !file->is_dir) ? file : NULL;
+}
 
+static const struct ramdisk_file *ramdisk_lookup_program(const char *name) {
+	const struct ramdisk_file *file = lookup_program_path(name);
+	if (file != NULL || name[0] == '/')
+		return file; /* exact hit, or absolute miss -> NULL */
 	char path[PATH_BUF];
 	int n = snprintf(path, sizeof(path), "/bin/%s", name);
 	if (n >= 0 && (size_t)n < sizeof(path)) {
-		file = ramdisk_find(path);
+		file = lookup_program_path(path);
 		if (file != NULL)
 			return file;
 	}
 	n = snprintf(path, sizeof(path), "/%s", name);
 	if (n >= 0 && (size_t)n < sizeof(path))
-		file = ramdisk_find(path);
+		file = lookup_program_path(path);
 	return file;
 }
 
@@ -234,6 +238,7 @@ static int elf_run_argv(const char *name, int argc, const char *const argv[]) {
 	tss_set_rsp0(kstack_top);
 	paging_switch(pml4);
 	uint64_t ret = usermode_enter(entry, user_rsp, kstack_top, 0x002ULL);
+	fd_table_free(depth + 1);
 	paging_switch(prev_pml4);
 	if (depth > 0) {
 		tss_set_rsp0((uint64_t)um_kstacks[depth - 1] + UM_KSTACK_SIZE);
